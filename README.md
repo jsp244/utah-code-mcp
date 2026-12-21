@@ -118,6 +118,25 @@ The server sends instructions with its tools: quote the returned text, read the 
 stating what it requires, mind the effective dates, and never treat a missing number as proof that a law
 never existed.
 
+## Sharing it with people outside your network
+
+The server has no login of its own: on your network anyone can use it. To let a few people in from outside,
+use the second entrance in [deploy/nginx-utcode.conf.example](deploy/nginx-utcode.conf.example) behind a tunnel
+or reverse proxy that gives you a public https address:
+
+- Every outside request needs a current **token**. Give each person their own:
+  `sudo utcode-token add jane --days 90` prints the token (and, with `UTCODE_PUBLIC_URL` set, the full address
+  `https://YOUR.NAME/mcp/TOKEN`). Only a hash is stored. `utcode-token list | extend NAME | revoke NAME`.
+  When a token runs out, the assistant shows `UTCODE_RENEW_MESSAGE`.
+- The token can be part of the address, so it works in every MCP client, including chat apps that only take a URL;
+  clients that can send headers may use `Authorization: Bearer TOKEN` with `https://YOUR.NAME/mcp` instead.
+- nginx limits each token to 30 requests a minute (short bursts allowed) and everyone together to 120, at most 4
+  connections per token, and logs only the first characters of a token.
+- Firewall the machine so only the tunnel can reach port 8080, and so the server cannot reach the rest of your
+  network: then a flaw in the server software stops at this machine.
+
+What a token gives is read access to public law, so a leaked one mostly costs you computing time; revoke it.
+
 ## Nightly update and alerts
 
 `utcode-update.timer` runs at 03:40 local time. It asks le.utah.gov for each file with If-Modified-Since,

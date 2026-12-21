@@ -22,6 +22,8 @@ install -d -m 755 /opt/utcode/tests && install -m 644 "$SRC"/tests/*.py /opt/utc
 /opt/utcode/venv/bin/pip install -q -r "$SRC/requirements.txt"
 [ -f /etc/utcode.env ] || install -m 644 "$SRC/utcode.env.example" /etc/utcode.env
 install -m 755 "$SRC/deploy/utcode" /usr/local/bin/utcode
+install -m 755 "$SRC/deploy/utcode-token" /usr/local/sbin/utcode-token
+install -d -m 750 -o root -g utcode_ro /etc/utcode
 
 # Database: local socket only, peer login. utcode owns the data; utcode_ro (the server) can only read.
 pg() { runuser -u postgres -- psql -qAt "$@"; }
