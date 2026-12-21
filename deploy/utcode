@@ -1,0 +1,7 @@
+#!/bin/sh
+# Run a loader command (load.py) as the utcode user with the settings in /etc/utcode.env.
+#   utcode update | init | laws | renumber | embed | reembed | words | stats
+set -a; . /etc/utcode.env; set +a
+cd /var/lib/utcode || exit 1
+if [ "$(id -un)" = utcode ]; then exec /opt/utcode/venv/bin/python /opt/utcode/load.py "$@"; fi
+exec runuser -u utcode -- /opt/utcode/venv/bin/python /opt/utcode/load.py "$@"

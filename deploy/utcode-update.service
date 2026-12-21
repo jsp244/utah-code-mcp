@@ -1,0 +1,12 @@
+[Unit]
+Description=Copy changed Utah Code files from le.utah.gov
+After=postgresql.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=utcode
+EnvironmentFile=/etc/utcode.env
+WorkingDirectory=/var/lib/utcode
+ExecStart=/opt/utcode/venv/bin/python /opt/utcode/load.py update
+TimeoutStartSec=6h
