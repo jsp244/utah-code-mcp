@@ -76,10 +76,10 @@ sudo utcode update --titles 52    # optional: a one-title trial run, a minute or
 sudo utcode update                # everything
 ```
 
-The full load downloads about 85 MB in 140 files, two seconds apart (the Legislature's server rejects bursts),
-then embeds about 43,000 passages and reads a few hundred enrolled bills for renumberings. Plan on about an
-hour; most of it is embedding, and that depends on your GPU. After that the nightly run only fetches files that
-changed and takes about five minutes.
+The full load downloads about 85 MB in 140 files, then embeds about 43,000 passages and reads a few hundred enrolled
+bills for renumberings. The Legislature's `robots.txt` asks programs to wait ten seconds between requests, so plan on
+about two hours: more than half of that is waiting, the rest is embedding and depends on your GPU. After that the
+nightly run only fetches files that changed and takes about 20 minutes, nearly all of it waiting.
 
 ## Connect an assistant
 
@@ -165,18 +165,23 @@ The installer copies the tests to `/opt/utcode/tests`. As root:
 ```sh
 set -a; . /etc/utcode.env; set +a
 runuser -u utcode_ro -- /opt/utcode/venv/bin/python /opt/utcode/tests/rank_eval.py   # search quality
-runuser -u utcode -- /opt/utcode/venv/bin/python /opt/utcode/tests/web_check.py      # 25 random sections vs the public pages
+runuser -u utcode -- /opt/utcode/venv/bin/python /opt/utcode/tests/web_check.py      # 25 random sections vs the public pages, 9 minutes
 /opt/utcode/venv/bin/python /opt/utcode/tests/ask.py get_section cite=52-4-202       # call any tool
 ```
 
 [tests/change_test.py](tests/change_test.py) loads a title into a scratch database, edits it, and checks that
-additions, amendments, date changes and removals are recorded (instructions at the top of the file).
+additions, amendments, date changes and removals are recorded, and that `robots.txt` is obeyed (instructions at the
+top of the file).
 
 ## How it works
 
 - **Source:** the per-title XML files that le.utah.gov serves for its code pages
   (`/xcode/TitleNN/CNN_1800010118000101.xml`), plus the Legislature's developer API for the Constitution and
   rules. Do not use the single whole-code file `/xcode/C_1800010118000101.xml`: it looks current but dates from 2014.
+- **robots.txt:** every run first reads the `robots.txt` of each host. Pages that it closes to programs are never
+  requested, and the wait between two requests to a host is at least the one it asks for (ten seconds on le.utah.gov in
+  December 2026; the developer API has no `robots.txt` and gets two). If it ever closes the list of titles or a title,
+  the run reports a failure and the copy you have stays.
 - **Parsing:** [app/parse.py](app/parse.py) turns each section into indented text with subsection labels, keeps
   every tagged citation, and inherits effective dates from parts and chapters. On the December 2026 code it loses
   no text (checked word for word against every section) and 25 of 25 random sections match the public web pages.

@@ -23,6 +23,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import urllib.robotparser
 
 import psycopg
 
@@ -30,7 +31,9 @@ import embedder
 import parse
 
 DSN = os.environ.get("UTCODE_DSN", "dbname=utcode")
-PAUSE = 2.0  # seconds between requests; le.utah.gov answers bursts with "Request Rejected"
+# Seconds between two requests to one host; a longer wait in the host's robots.txt wins. le.utah.gov asks for 10 there (and answers
+# bursts with "Request Rejected"); glen, its data service for programs, has no such file.
+PAUSE = collections.defaultdict(lambda: 2, {"le.utah.gov": 10})
 UA = {"User-Agent": "Mozilla/5.0"}
 # The list page of the current code. (Not xcode/C_1800010118000101.xml: that single-file copy dates from 2014.)
 INDEX = "https://le.utah.gov/xcode/C_1800010118000101.html"
@@ -43,20 +46,39 @@ NOTIFY_URL = os.environ.get("UTCODE_NOTIFY_URL", "").strip()
 NOTIFY_DIR = os.environ.get("UTCODE_NOTIFY_DIR", "").strip()
 NOTIFY_TOPIC = os.environ.get("UTCODE_NOTIFY_TOPIC", "utcode")
 ROMAN = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
-_last = [0.0]
+_last, _robots = collections.defaultdict(float), {}
 
 
 def log(*a):
     print(*a, flush=True)
 
 
+def robots(host):
+    """The host's robots.txt, read once per run. No such file: everything is open. If it cannot be read, nothing on that host is."""
+    if host not in _robots:
+        st, body, _ = get(f"https://{host}/robots.txt")
+        r = urllib.robotparser.RobotFileParser()
+        r.parse(body.decode("utf-8", "replace").splitlines())
+        PAUSE[host] = max(PAUSE[host], r.crawl_delay("*") or 0)
+        _robots[host] = r
+        log(f"{host}: {'robots.txt read' if st == 200 else 'no robots.txt'}, {PAUSE[host]} s between requests")
+    return _robots[host]
+
+
+def is_open(url):
+    """False for a page that the site closes to programs."""
+    return url.endswith("/robots.txt") or robots(url.split("/")[2]).can_fetch("*", url)
+
+
 def get(url, headers=None, tries=4):
-    """(status, body, headers); 304 and 404 are returned, other failures are retried."""
+    """(status, body, headers); 304 and 404 are returned, other failures are retried. Never asks for a page that is closed to programs."""
+    if not is_open(url):
+        raise RuntimeError(f"robots.txt closes this page to programs: {url}")
+    host = url.split("/")[2]
     for i in range(tries):
-        wait = PAUSE - (time.time() - _last[0])
+        wait = PAUSE[host] - (time.time() - _last[host])
         if wait > 0:
             time.sleep(wait)
-        _last[0] = time.time()
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={**UA, **(headers or {})}), timeout=120) as r:
                 body = r.read()
@@ -69,6 +91,8 @@ def get(url, headers=None, tries=4):
             err = e
         except OSError as e:
             err = e
+        finally:
+            _last[host] = time.time()  # the wait counts from the end of the answer
         log("  retry", i + 1, url, err)
         time.sleep(20 * (i + 1))
     raise RuntimeError(f"cannot read {url}: {err}")
@@ -188,7 +212,11 @@ def store(cur, corpus, number, secs, first):
 
 def update(conn, seed=None, only=None):
     cur = conn.cursor()
-    srcs = source_list(only)
+    try:
+        srcs = source_list(only)
+    except RuntimeError as e:  # no list (the site is down, or closed it to programs): keep the copy we have and report it
+        log("FAILED", e)
+        return [], [str(e)]
     log(len(srcs), "files listed")
     cur.execute("SELECT corpus, number, last_modified, sha256 FROM source")
     known = {(a, b): (c, d) for a, b, c, d in cur.fetchall()}

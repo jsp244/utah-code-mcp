@@ -48,7 +48,7 @@ cat <<EOF
 
 Installed. Next:
   1. Check /etc/utcode.env (embedding service, which host names may reach the server, alerts).
-  2. First load, about an hour with embeddings:   utcode update
+  2. First load, about two hours with embeddings: utcode update
      (try a single title first if you like:      utcode update --titles 52)
   3. Point your MCP client at http://<this machine>:${UTCODE_PORT:-8095}/mcp  (see README.md)
 EOF
