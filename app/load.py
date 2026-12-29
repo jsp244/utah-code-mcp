@@ -16,6 +16,7 @@ import argparse
 import collections
 import hashlib
 import html
+import http.client
 import json
 import os
 import re
@@ -89,7 +90,7 @@ def get(url, headers=None, tries=4):
             if e.code in (304, 404):
                 return e.code, b"", e.headers
             err = e
-        except OSError as e:
+        except (OSError, http.client.HTTPException) as e:  # the second when an answer breaks off halfway
             err = e
         finally:
             _last[host] = time.time()  # the wait counts from the end of the answer
@@ -127,7 +128,9 @@ def roman(s):
 
 
 def source_list(only=None):
-    """[(corpus, number, url)] of everything the Legislature publishes now (only: limit to these title numbers)."""
+    """[(corpus, number, url)] of everything the Legislature publishes now (only: limit to these title numbers).
+    update() takes a file that is not listed for repealed, so a list that is far too short is an error
+    (December 2026: 96 titles, 23 articles with the preamble, 17 rule titles)."""
     out = []
     _, b, _ = get(INDEX)
     for t, v in sorted(set(re.findall(r"Title([0-9A-Z]+)/[0-9A-Z]+\.html\?v=(C[0-9A-Z]+_[0-9]+)", b.decode("utf-8", "replace")))):
@@ -135,11 +138,17 @@ def source_list(only=None):
     if len(out) < 80:
         raise RuntimeError(f"title list looks wrong: only {len(out)} titles")
     _, b, _ = get(f"{GLEN}/const/list/{TOKEN}")
-    for n in re.findall(r'<article number="([^"]+)"', b.decode("latin-1")):
+    found = re.findall(r'<article number="([^"]+)"', b.decode("latin-1"))
+    if len(found) < 20:
+        raise RuntimeError(f"Constitution list looks wrong: only {len(found)} articles")
+    for n in found:
         m = re.fullmatch(r"Article ([IVXLC]+)", n)
         out.append(("constitution", n, f"{GLEN}/const/A{roman(m.group(1)) if m else 0}/{TOKEN}"))  # A0 = the preamble
     _, b, _ = get(f"{GLEN}/rule/list/{TOKEN}")
-    for n in re.findall(r'<title number="([^"]+)"', b.decode("latin-1")):
+    found = re.findall(r'<title number="([^"]+)"', b.decode("latin-1"))
+    if len(found) < 14:
+        raise RuntimeError(f"rules list looks wrong: only {len(found)} titles")
+    for n in found:
         out.append(("rules", n, f"{GLEN}/rule/{n}/{TOKEN}"))
     if only:
         out = [x for x in out if x[0] == "code" and x[1].upper() in only]
@@ -339,6 +348,8 @@ def load_law_list(conn, session):
                         (session, td[-1].lstrip("0"), m.group(1), td[0]))
             n += 1
     conn.commit()
+    if not n:  # the code names laws of this session
+        raise RuntimeError("the list is missing or empty")
     return n
 
 
@@ -347,9 +358,10 @@ def sessions_named(cur):
     return sorted({y + ("GS" if k == "General" else "S" + (n or "1")) for y, k, n in cur.fetchall()}, reverse=True)
 
 
-def load_laws(conn):
+def load_laws(conn, failed):
     """Load the passed-bills list of every session the code names (1997 on; earlier lists are not online).
-    The two newest years are read again each time, because their lists fill in as bills are signed."""
+    The two newest years are read again each time, because their lists fill in as bills are signed.
+    A list that cannot be read is added to failed."""
     cur = conn.cursor()
     cur.execute("SELECT DISTINCT session FROM law")
     have = {r[0] for r in cur.fetchall()}
@@ -360,7 +372,8 @@ def load_laws(conn):
             try:
                 log(s, load_law_list(conn, s), "laws")
             except RuntimeError as e:
-                log(s, "FAILED", e)
+                failed.append(f"passed bills {s}: {e}")
+                log("FAILED", failed[-1])
 
 
 CITE = r"[0-9]+[A-Z]?-[0-9]+[a-z]{0,2}(?:\.[0-9]+)?-[0-9]+[a-z]?(?:\.[0-9]+)?(?:-[0-9]+)?"
@@ -395,9 +408,10 @@ def enrolled(session, bill):
     return None, None, None
 
 
-def renumber(conn):
-    """Scan every law that a current section names as its renumbering, and every passed recodification bill."""
-    load_laws(conn)
+def renumber(conn, failed):
+    """Scan every law that a current section names as its renumbering, and every passed recodification bill.
+    A page that cannot be read is added to failed, and tried again next night."""
+    load_laws(conn, failed)
     cur = conn.cursor()
     cur.execute(r"""SELECT DISTINCT m[2] || CASE WHEN m[3]='General' THEN 'GS' ELSE 'S' || coalesce(nullif(m[4],''),'1') END, m[1]
                     FROM section, regexp_matches(history, 'enumbered[^;]*Chapter ([0-9]+), ([0-9]{4}) (General|Special) Session ?([0-9]*)', 'g') m WHERE corpus='code'""")
@@ -419,8 +433,11 @@ def renumber(conn):
         else:
             try:
                 pairs, gone, url = enrolled(s, r[0])
+                if pairs is None and s[:4] >= str(time.localtime().tm_year - 1):  # normal for an old bill, not for a new one
+                    raise RuntimeError("not online")
             except RuntimeError as e:
-                log(" ", s, ch, e)
+                failed.append(f"enrolled bill {s} {r[0]}: {e}")
+                log("FAILED", failed[-1])
                 continue
             if pairs is None:
                 pairs, gone, status = [], [], "enrolled bill not online"
@@ -509,7 +526,7 @@ def main():
     ap.add_argument("--seed", help="update: read title files from this folder (NN.xml + meta.json) instead of downloading")
     ap.add_argument("--no-notify", "--no-push", action="store_true")
     a = ap.parse_args()
-    conn = psycopg.connect(DSN)
+    conn, failed = psycopg.connect(DSN), []
     if a.cmd == "init":
         sql = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")).read()
         conn.execute(sql.replace("vector(768)", f"vector({embedder.DIM})"))
@@ -517,7 +534,7 @@ def main():
     elif a.cmd == "update":
         only = {t.strip().upper() for t in a.titles.split(",")} if a.titles else None
         changes, failed = update(conn, a.seed, only)
-        steps = [("embeddings", embed_missing), ("word counts", count_words)] + ([] if only else [("renumbering", renumber)])
+        steps = [("embeddings", embed_missing), ("word counts", count_words)] + ([] if only else [("renumbering", lambda c: renumber(c, failed))])
         for what, fn in steps:
             try:
                 fn(conn)
@@ -528,12 +545,10 @@ def main():
         log(f"{len(changes)} changes, {len(failed)} failures")
         if not a.no_notify:
             report(changes, failed)
-        if failed:
-            sys.exit(1)
     elif a.cmd == "laws":
-        load_laws(conn)
+        load_laws(conn, failed)
     elif a.cmd == "renumber":
-        log(renumber(conn), "renumberings stored")
+        log(renumber(conn, failed), "renumberings stored")
     elif a.cmd == "embed":
         embed_missing(conn)
     elif a.cmd == "reembed":
@@ -547,6 +562,8 @@ def main():
                   "SELECT 'changes', count(*), max(seen_at)::date FROM change", "SELECT key, value, '' FROM meta ORDER BY 1"):
             for r in conn.execute(q).fetchall():
                 log(*r)
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

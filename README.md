@@ -144,6 +144,10 @@ parses the ones that changed, records the differences, embeds new text and reads
 Set `UTCODE_NOTIFY_URL` (for example an [ntfy](https://ntfy.sh) topic) to get a message when sections change or
 something fails. Log: `journalctl -u utcode-update`.
 
+A list of titles, articles or rules that is missing or far too short is taken for an error, not for a repeal: that
+night's run reports a failure and the copy you have stays as it is. A list of passed bills or a new enrolled bill that
+cannot be read is reported too, and tried again the next night.
+
 ## Search quality
 
 [tests/rank_eval.py](tests/rank_eval.py) asks 34 plain-English questions with known answers.
@@ -170,8 +174,8 @@ runuser -u utcode -- /opt/utcode/venv/bin/python /opt/utcode/tests/web_check.py 
 ```
 
 [tests/change_test.py](tests/change_test.py) loads a title into a scratch database, edits it, and checks that
-additions, amendments, date changes and removals are recorded, and that `robots.txt` is obeyed (instructions at the
-top of the file).
+additions, amendments, date changes and removals are recorded, that `robots.txt` is obeyed, and that a missing list or
+an unreadable page is reported and removes nothing (instructions at the top of the file).
 
 ## How it works
 
@@ -180,7 +184,7 @@ top of the file).
   rules. Do not use the single whole-code file `/xcode/C_1800010118000101.xml`: it looks current but dates from 2014.
 - **robots.txt:** every run first reads the `robots.txt` of each host. Pages that it closes to programs are never
   requested, and the wait between two requests to a host is at least the one it asks for (ten seconds on le.utah.gov in
-  December 2026; the developer API has no `robots.txt` and gets two). If it ever closes the list of titles or a title,
+  December 2026; the developer API has no `robots.txt` and gets two). If it ever closes a page that the update needs,
   the run reports a failure and the copy you have stays.
 - **Parsing:** [app/parse.py](app/parse.py) turns each section into indented text with subsection labels, keeps
   every tagged citation, and inherits effective dates from parts and chapters. On the December 2026 code it loses
