@@ -162,6 +162,11 @@ How often the right section comes back (December 2026 code):
 The weights are at the top of [app/server.py](app/server.py); `rank_eval.py --grid` tries others, and
 `--column/--model` scores a second set of embeddings without touching the live one.
 
+## Where the data comes from
+
+[SOURCES.md](SOURCES.md) lists every source with its address, what it fills, how often it is read, and how a single
+record leads back to it. The same list as a spreadsheet: [data/sources.csv](data/sources.csv).
+
 ## Tests
 
 The installer copies the tests to `/opt/utcode/tests`. As root:
