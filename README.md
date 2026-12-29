@@ -181,16 +181,20 @@ runuser -u utcode -- /opt/utcode/venv/bin/python /opt/utcode/tests/web_check.py 
 [tests/change_test.py](tests/change_test.py) loads a title into a scratch database, edits it, and checks that
 additions, amendments, date changes and removals are recorded, that `robots.txt` is obeyed, and that a missing list or
 an unreadable page is reported and removes nothing (instructions at the top of the file).
+[tests/robots_test.py](tests/robots_test.py) checks how a `robots.txt` is understood.
 
 ## How it works
 
 - **Source:** the per-title XML files that le.utah.gov serves for its code pages
   (`/xcode/TitleNN/CNN_1800010118000101.xml`), plus the Legislature's developer API for the Constitution and
   rules. Do not use the single whole-code file `/xcode/C_1800010118000101.xml`: it looks current but dates from 2014.
-- **robots.txt:** every run first reads the `robots.txt` of each host. Pages that it closes to programs are never
+- **robots.txt:** every run first reads the `robots.txt` of each host, the way
+  [RFC 9309](https://www.rfc-editor.org/rfc/rfc9309.html) says. Pages that it closes to programs are never
   requested, and the wait between two requests to a host is at least the one it asks for (ten seconds on le.utah.gov in
-  December 2026; the developer API has no `robots.txt` and gets two). If it ever closes a page that the update needs,
-  the run reports a failure and the copy you have stays.
+  December 2026; the developer API has no `robots.txt` and gets two). A site that answers "not there" or "refused" (any
+  4xx but 429) has no rules. If the file cannot be read, the rules of the night before count; without them the host is
+  left alone that night. Then, or if the site ever closes a page that the update needs, the run reports a failure and
+  the copy you have stays.
 - **Parsing:** [app/parse.py](app/parse.py) turns each section into indented text with subsection labels, keeps
   every tagged citation, and inherits effective dates from parts and chapters. On the December 2026 code it loses
   no text (checked word for word against every section) and 25 of 25 random sections match the public web pages.

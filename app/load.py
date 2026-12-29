@@ -24,12 +24,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
-import urllib.robotparser
+from datetime import datetime
 
 import psycopg
 
 import embedder
 import parse
+from robots import Rules
 
 DSN = os.environ.get("UTCODE_DSN", "dbname=utcode")
 # Seconds between two requests to one host; a longer wait in the host's robots.txt wins. le.utah.gov asks for 10 there (and answers
@@ -47,7 +48,8 @@ NOTIFY_URL = os.environ.get("UTCODE_NOTIFY_URL", "").strip()
 NOTIFY_DIR = os.environ.get("UTCODE_NOTIFY_DIR", "").strip()
 NOTIFY_TOPIC = os.environ.get("UTCODE_NOTIFY_TOPIC", "utcode")
 ROMAN = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
-_last, _robots = collections.defaultdict(float), {}
+_last, _robots = collections.defaultdict(float), {}  # when a host's last answer ended; its rules in this run, None if they cannot be read
+_known = {}  # [time, text] of the last robots.txt of each host (kept in table meta)
 
 
 def log(*a):
@@ -55,20 +57,30 @@ def log(*a):
 
 
 def robots(host):
-    """The host's robots.txt, read once per run. No such file: everything is open. If it cannot be read, nothing on that host is."""
+    """The rules in a host's robots.txt, read once per run. An answer 4xx means that there are none (RFC 9309, 2.3.1.3). When the file cannot be
+    read (no answer, 429, 5xx), the answer of the night before counts; without one, nothing on that host is open in this run."""
     if host not in _robots:
-        st, body, _ = get(f"https://{host}/robots.txt")
-        r = urllib.robotparser.RobotFileParser()
-        r.parse(body.decode("utf-8", "replace").splitlines())
-        PAUSE[host] = max(PAUSE[host], r.crawl_delay("*") or 0)
-        _robots[host] = r
-        log(f"{host}: {'robots.txt read' if st == 200 else 'no robots.txt'}, {PAUSE[host]} s between requests")
+        at, text = _known.get(host, (0, None))
+        if time.time() - at > 36 * 3600:
+            text = None
+        try:
+            st, body, _ = get(f"https://{host}/robots.txt", tries=4 if text is None else 1)
+            text, said = (body.decode("utf-8", "replace"), "robots.txt read") if st == 200 else ("", "no robots.txt")
+            _known[host] = [time.time(), text]
+        except RuntimeError as e:
+            log(f"  {e}")
+            said = "closed for this run" if text is None else f"the rules of {datetime.fromtimestamp(at):%m/%d %H:%M} still count"
+        _robots[host] = None if text is None else Rules(text)
+        PAUSE[host] = max(PAUSE[host], _robots[host].pause if _robots[host] else 0)
+        log(f"{host}: {said}" + (f", {PAUSE[host]:g} s between requests" if _robots[host] else ""))
+    if not _robots[host]:
+        raise RuntimeError(f"{host} is closed for this run, its robots.txt cannot be read")
     return _robots[host]
 
 
 def is_open(url):
     """False for a page that the site closes to programs."""
-    return url.endswith("/robots.txt") or robots(url.split("/")[2]).can_fetch("*", url)
+    return url.endswith("/robots.txt") or robots(url.split("/")[2]).allows(url)
 
 
 def get(url, headers=None, tries=4):
@@ -87,15 +99,16 @@ def get(url, headers=None, tries=4):
                     raise OSError("Request Rejected")
                 return r.status, body, r.headers
         except urllib.error.HTTPError as e:
-            if e.code in (304, 404):
+            if e.code in (304, 404) or url.endswith("/robots.txt") and 400 <= e.code < 500 and e.code != 429:
                 return e.code, b"", e.headers
             err = e
         except (OSError, http.client.HTTPException) as e:  # the second when an answer breaks off halfway
             err = e
         finally:
             _last[host] = time.time()  # the wait counts from the end of the answer
-        log("  retry", i + 1, url, err)
-        time.sleep(20 * (i + 1))
+        if i + 1 < tries:
+            log("  retry", i + 1, url, err)
+            time.sleep(20 * (i + 1))
     raise RuntimeError(f"cannot read {url}: {err}")
 
 
@@ -527,6 +540,8 @@ def main():
     ap.add_argument("--no-notify", "--no-push", action="store_true")
     a = ap.parse_args()
     conn, failed = psycopg.connect(DSN), []
+    if a.cmd in ("update", "laws", "renumber"):  # what reads from the Legislature's sites goes by their rules; those of the night before are kept
+        _known.update(json.loads(get_meta(conn, "robots") or "{}"))
     if a.cmd == "init":
         sql = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")).read()
         conn.execute(sql.replace("vector(768)", f"vector({embedder.DIM})"))
@@ -555,11 +570,14 @@ def main():
         log(reembed(conn), "pieces embedded with", embedder.MODEL)
     elif a.cmd == "words":
         count_words(conn)
+    if _known:
+        set_meta(conn, "robots", json.dumps(_known))
+        conn.commit()
     if a.cmd in ("stats", "init"):
         for q in ("SELECT corpus, count(*) FILTER (WHERE is_current), count(DISTINCT cite) FILTER (WHERE is_current) FROM section GROUP BY 1 ORDER BY 1",
                   "SELECT 'pieces', count(*), count(embedding) FROM chunk", "SELECT 'citations', count(*), count(DISTINCT to_cite) FROM xref",
                   "SELECT 'renumbered', count(*), count(DISTINCT old_cite) FROM renumber", "SELECT 'laws', count(*), count(DISTINCT session) FROM law",
-                  "SELECT 'changes', count(*), max(seen_at)::date FROM change", "SELECT key, value, '' FROM meta ORDER BY 1"):
+                  "SELECT 'changes', count(*), max(seen_at)::date FROM change", "SELECT key, left(value, 90), '' FROM meta ORDER BY 1"):
             for r in conn.execute(q).fetchall():
                 log(*r)
     if failed:

@@ -5,7 +5,7 @@ Needs a scratch database:  runuser -u postgres -- psql -c "create database utcod
                            runuser -u postgres -- psql -d utcode_test -c "create extension vector; create extension pg_trgm"
 Run:  runuser -u utcode -- /opt/utcode/venv/bin/python /opt/utcode/tests/change_test.py      (then drop the database)
 """
-import http.client, io, os, re, sys, time, urllib.error, urllib.request
+import http.client, io, json, os, re, sys, time, urllib.error, urllib.request
 from unittest import mock
 os.environ["UTCODE_DSN"] = "dbname=utcode_test"
 APP = os.environ.get("UTCODE_APP", "/opt/utcode")
@@ -46,18 +46,18 @@ check("robots.txt read first, then 10 seconds between requests", le[0][0] == LE 
 # Then a pretend site (no request leaves this machine, and nobody waits).
 class Page(io.BytesIO):
     status, headers = 200, {}
-def pretend(rules, fn, page=lambda url: b"a page"):
+def pretend(rules, fn, page=lambda url: b"a page", known={}):
     """(addresses asked for, waits, result or error) of fn() when every site has this robots.txt and answers with page(url).
-    An answer of None = it cannot be read, 404 = not found, an exception = the transfer ends with it."""
+    An answer of None = it cannot be read, a number = that HTTP status, an exception = the transfer ends with it. known = the rules kept from before."""
     asked, waits = [], []
     def site(req, **k):
         asked.append(req.full_url)
         body = rules if req.full_url.endswith("/robots.txt") else page(req.full_url)
         if body is None: raise OSError("the site is down")
-        if body == 404: raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+        if isinstance(body, int): raise urllib.error.HTTPError(req.full_url, body, "Pretend", {}, None)
         if isinstance(body, Exception): raise body
         return Page(body)
-    load._robots.clear(); load._last.clear()
+    load._robots.clear(); load._last.clear(); load._known.clear(); load._known.update(known)
     with mock.patch("urllib.request.urlopen", site), mock.patch("time.sleep", waits.append):
         try: return asked, waits, fn()
         except RuntimeError as e: return asked, waits, str(e)
@@ -69,6 +69,22 @@ asked, waits, out = pretend(closed.replace(b"10", b"25"), lambda: [load.get(LE +
 check("a longer wait is kept when the site asks for one", len(waits) == 2 and min(waits) > 24, [round(w, 1) for w in waits])
 asked, waits, out = pretend(None, lambda: load.get(LE + "/one"))
 check("nothing is read while robots.txt cannot be", set(asked) == {LE + "/robots.txt"}, out)
+X = "https://x.example"
+def tried(u):
+    try: return load.get(u)[0]
+    except RuntimeError as e: return str(e)
+for a in (400, 401, 403, 404, 410, 451):
+    asked, waits, out = pretend(a, lambda: [tried(X + "/one"), tried(X + "/two")])
+    check(f"robots.txt answers {a}: there are no rules, and it is asked once", out == [200, 200] and asked == [X + "/robots.txt", X + "/one", X + "/two"], out)
+for a in (429, 500, 503, None):
+    asked, waits, out = pretend(a, lambda: [tried(X + "/one"), tried(X + "/two")])
+    check(f"robots.txt answers {a or 'nothing'}: the site is closed for this run", all("x.example is closed for this run" in t for t in map(str, out)) and asked == [X + "/robots.txt"] * 4, out)
+def before(h): return {"x.example": [time.time() - h * 3600, "User-agent: *\nCrawl-delay: 7\nDisallow: /shut/\n"]}  # rules read h hours ago
+asked, waits, out = pretend(503, lambda: [tried(X + p) for p in ("/one", "/shut/two", "/three")], known=before(24.4))
+check("the next night it cannot be read: the rules of the night before count, with their pause",
+      out[::2] == [200, 200] and "closes this page" in str(out[1]) and asked == [X + p for p in ("/robots.txt", "/one", "/three")] and [round(w) for w in waits] == [7, 7], out, waits)
+asked, waits, out = pretend(503, lambda: tried(X + "/one"), known=before(48.4))
+check("... not those of two nights before", "closed for this run" in str(out) and set(asked) == {X + "/robots.txt"}, out)
 asked, waits, out = pretend(b"User-agent: *\nDisallow: /xcode/\n", lambda: load.update(conn))
 check("a closed list of titles is reported as a failure", out == ([], ["robots.txt closes this page to programs: " + load.INDEX]))
 
@@ -109,6 +125,17 @@ fine, whole, moved = (None, "0 changes, 0 failures", [], ""), [("code", 96, 96),
 out = night()
 check("a complete site is stored without a failure", out == fine and stored() == whole and rows("select old_cite, new_cite from renumber") == moved, out[1], stored())
 check("an old bill that is not online is no failure", rows("select session, status from law_scan order by 1") == [("1997GS", "enrolled bill not online"), (NEW, "ok")])
+def later(h):
+    """h hours go by. Returns the sites whose rules are kept."""
+    conn.rollback(); kept = json.loads(load.get_meta(conn, "robots") or "{}")
+    load.set_meta(conn, "robots", json.dumps({k: [t - h * 3600, x] for k, (t, x) in kept.items()})); conn.commit(); return sorted(kept)
+check("the rules of both sites are kept for the next night", later(24.4) == ["glen.le.utah.gov", "le.utah.gov"])
+out = night(rules=503)
+check("a night on which no robots.txt can be read: the update runs by the rules of the night before", out == fine and stored() == whole, out)
+later(24.4); out = night(rules=503)
+check("the second such night: nothing is asked for, it is reported, and nothing is removed", out[0] == 1 and out[2] == ["high"] and "closed for this run" in out[3] and stored() == whole, out)
+out = night()
+check("the night after everything is as before", out == fine and stored() == whole, out)
 for name, page in (("titles", load.INDEX), ("articles", CONST), ("rule titles", RULES)):
     for how, answer, text in (("missing", 404, "looks wrong: only 0"), ("empty", b"", "looks wrong: only 0"), ("half", SITE[page][:len(SITE[page]) // 2], "looks wrong: only"),
                               ("unreadable", None, "cannot read " + page), ("broken off", http.client.IncompleteRead(b""), "cannot read " + page)):
